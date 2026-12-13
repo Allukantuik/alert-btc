@@ -17,7 +17,7 @@ jobs:
         run: python3 price_alert.py
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          TARGETS: "48087,47422"          # ganti/tambah target di sini, contoh: "48807,46500"
+          TARGETS: "48000,47500"          # ganti/tambah target di sini, contoh: "48807,46500"
       - name: Simpan catatan alert
         run: |
           if [ -n "$(git status --porcelain alerts_done.txt)" ]; then
