@@ -107,7 +107,37 @@ canvas{display:block;width:100%;height:auto;image-rendering:pixelated}
 </style>
 <section class="stats" id="stats"></section>
 <section class="log"><h2>Log aktivitas</h2><ol id="log"></ol></section>
-<div class="ctl"><button id="ref" type="button">Muat ulang data</button></div>
+<style>
+.alarmbar{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.alarmbar .on{background:var(--acc);color:#062014;border-color:var(--acc)}
+.alarmbar span{color:var(--mute);font-size:17px}
+#alarm{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:16px;background:rgba(3,8,6,.86)}
+#alarm[hidden]{display:none}
+.abox{width:min(100%,460px);border:3px solid var(--acc);background:var(--panel);padding:18px;text-align:center;box-shadow:0 0 40px rgba(61,220,151,.35)}
+.abox.sell{border-color:var(--sell);box-shadow:0 0 40px rgba(255,107,107,.35)}
+.abox h2{margin:0;font-size:30px;line-height:1.1}
+.abox .big{font-size:56px;line-height:1;margin:10px 0;font-family:Silkscreen,monospace}
+.abox.sell .big{color:var(--sell)}.abox .big{color:var(--acc)}
+.abox .lv{text-align:left;margin:12px 0}
+.abox button{width:100%;font-size:22px;margin-top:8px}
+@keyframes flash{50%{opacity:.35}}
+.abox h2{animation:flash .8s steps(2) infinite}
+</style>
+<div class="alarmbar">
+  <button id="alBtn" type="button" aria-pressed="false">🔔 Nyalakan alarm</button>
+  <button id="alTest" type="button">Tes bunyi</button>
+  <button id="ref" type="button">Muat ulang data</button>
+  <span id="alInfo">Alarm mati. Halaman harus tetap terbuka agar alarm bisa bunyi.</span>
+</div>
+<div id="alarm" hidden role="alertdialog" aria-live="assertive">
+  <div class="abox" id="abox">
+    <h2 id="aTitle">SINYAL BARU</h2>
+    <div class="big" id="aBig">BUY</div>
+    <div class="note" id="aNote"></div>
+    <div class="lv" id="aLv"></div>
+    <button id="aOk" type="button">Oke, matikan alarm</button>
+  </div>
+</div>
 <p class="foot" id="foot">Semua posisi di halaman ini adalah <b>simulasi (paper trading)</b> dari sinyal yang dihitung otomatis, bukan posisi di akun broker. Harga memakai PAXG/USDT (Binance) yang mengikuti harga emas dan bisa beda beberapa dolar dari XAUUSD broker. Bukan saran keuangan.</p>
 
 </main>
@@ -117,6 +147,9 @@ canvas{display:block;width:100%;height:auto;image-rendering:pixelated}
 const P={fast:9,slow:21,htfLen:50,rsi:14,atr:14,swing:5,minSl:1.5,maxSl:6,cd:5,sess:[7,20],useSess:true,useVol:true};
 const HOSTS=['https://data-api.binance.vision','https://api.binance.com'];
 const SYM='PAXGUSDT';
+// Status dari EA MT5 (file status.json di branch "data" repo ini)
+const EA_URL='https://api.github.com/repos/Allukantuik/alert-btc/contents/status.json?ref=data';
+const EA_MAX_AGE=15*60e3, EA_EVERY=75e3;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const f2=x=>x==null||isNaN(x)?'–':x.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -198,10 +231,25 @@ function demoData(){
   const k15=[];for(const b of k1){const t=Math.floor(b.t/900000)*900000,L=k15[k15.length-1];if(!L||L.t!==t)k15.push({t,o:b.o,h:b.h,l:b.l,c:b.c});else{L.h=Math.max(L.h,b.h);L.l=Math.min(L.l,b.l);L.c=b.c}}
   return [k1.slice(-1000),k15];
 }
-let S=null,demo=false;
+let S=null,demo=false,eaJson=null,eaAt=0;
+async function getEA(){
+  if(Date.now()-eaAt<EA_EVERY&&eaJson)return eaJson;
+  eaAt=Date.now();
+  try{const r=await fetch(EA_URL,{headers:{Accept:'application/vnd.github.raw+json'},cache:'no-store'});
+    if(r.ok)eaJson=await r.json()}catch(e){}
+  return eaJson;
+}
+function fromEA(j){
+  const c=j.c||[];
+  return {ea:j,price:j.price,k1:c.map(a=>({t:a[0],o:a[1],h:a[2],l:a[3],c:a[4]})),eF:c.map(a=>a[5]),eS:c.map(a=>a[6]),
+    pos:j.pos?{...j.pos}:null,log:j.log||[],trades:[],st:{}};
+}
 async function refresh(){
+  const j=await getEA();
+  if(j&&j.updated&&Date.now()-j.updated<EA_MAX_AGE){demo=false;S=fromEA(j);render();return}
   try{const [a,b]=await Promise.all([getK('1m',1000),getK('15m',400)]);demo=false;S=run(a,b)}
   catch(e){demo=true;const [a,b]=demoData();S=run(a,b)}
+  S.eaOff=!!j;
   render();
 }
 
@@ -216,7 +264,25 @@ const AG=[
  {id:'acc',n:'Akuntan',r:'statistik',shirt:'#2c7d86',hair:'#1a1a1a',skin:'#c98f66',x:6.1,y:2.4}
 ];
 const MSG={};const BUB={};
+function agentTextEA(){
+  const j=S.ea,pos=S.pos,cur=j.cur||'';
+  const tr=j.trend==='UP'?'NAIK':j.trend==='DOWN'?'TURUN':'SAMPING',side=j.trend==='UP'?'BUY':j.trend==='DOWN'?'SELL':null;
+  MSG.trend=`Tren M15 ${tr}. EMA50 di ${f2(j.hEma)} (dari MT5).`;BUB.trend=side==='BUY'?'↑':side==='SELL'?'↓':'~';
+  const sc=side==='BUY'?j.nb:j.nq;
+  MSG.tech=side?(sc===4?`Setup ${side} lengkap!`:`Cari ${side}: ${sc}/4 syarat terpenuhi. RSI ${(+j.rsi).toFixed(1)}.`):'Tren M15 belum jelas, nggak cari setup dulu.';
+  BUB.tech=side?(sc===4?'!':`${sc}/4`):'…';
+  const sl=side==='SELL'?j.slS:j.slB;
+  MSG.risk=!j.sess?'Di luar jam ramai (14.00–03.00 WIB). Entry ditahan.':!j.vol?`Market sepi (ATR ${(+j.atr).toFixed(2)}). Entry ditahan.`:`Jarak SL calon ${f2(sl)} USD ${sl>j.maxSl?'(terlalu jauh, skip)':'(aman)'}.`;
+  BUB.risk=!j.sess||!j.vol?'✕':'✓';
+  MSG.exec=pos?`Posisi ${pos.dir} ${pos.legs} leg dibuka ${wib(pos.t)} di ${f2(pos.entry)} (akun ${j.demo?'demo':'REAL'}).`:'Standby, nunggu setup lengkap dari analis.';
+  BUB.exec=pos?pos.dir:'zz';
+  MSG.guard=pos?(pos.t1?`TP1 kena, 50% aman, SL di entry. Sisa ke TP2 ${f2(pos.tp2)}.`:`Jaga ${pos.legs} leg. Floating ${f2(pos.float)} ${cur}. SL ${f2(pos.sl)}.`):'Nggak ada posisi yang dijaga.';
+  BUB.guard=pos?(pos.t1?'BE':f2(pos.float)):'–';
+  MSG.acc=`Hari ini ${j.today.n} entry, P/L ${f2(j.today.pl)} ${cur}.`;BUB.acc=f2(j.today.pl);
+  MSG.core=`Terhubung ke EA MT5 (${j.symbol}). Update ${wib(j.updated)} WIB.`;BUB.core='◉';
+}
 function agentText(){
+  if(S.ea)return agentTextEA();
   const s=S.st,pos=S.pos,today=todayTrades();
   const tr=s.up?'NAIK':s.dn?'TURUN':'SAMPING';
   MSG.trend=s.h?`Tren M15 ${tr}. EMA50 di ${f2(s.h)} ${s.h>s.hPrev?'naik':'turun'}.`:'Mengumpulkan data M15…';
@@ -244,18 +310,23 @@ function todayTrades(){const d=new Date(Date.now()+7*3600e3);d.setUTCHours(0,0,0
 // ================== RENDER HTML ==================
 function render(){
   agentText();
-  $('mode').hidden=!demo;$('liveTag').textContent=demo?'DEMO':'LIVE';$('mode').textContent=demo?'MODE DEMO · data contoh (data live gagal dimuat)':'';
-  $('px').textContent=`${demo?'DEMO':'PAXG'} ${f2(S.price)}`;
+  const ea=S.ea;
+  $('mode').hidden=!demo&&!S.eaOff;
+  $('mode').textContent=demo?'MODE DEMO · data contoh (data live gagal dimuat)':S.eaOff?'EA offline · menampilkan simulasi':'';
+  $('liveTag').textContent=ea?'LIVE · EA':demo?'DEMO':'SIMULASI';
+  $('px').textContent=ea?`${ea.symbol} ${f2(S.price)}`:`${demo?'DEMO':'PAXG'} ${f2(S.price)}`;
+  $('foot').innerHTML=ea?`Posisi di halaman ini <b>asli dari EA di MT5</b> (akun ${ea.demo?'demo':'<b>REAL</b>'}, ${esc(ea.cur)}), dikirim lewat GitHub. Bisa telat sampai sekitar 5 menit. Bukan saran keuangan.`
+    :'Semua posisi di halaman ini adalah <b>simulasi (paper trading)</b> dari sinyal yang dihitung otomatis, bukan posisi di akun broker. Harga memakai PAXG/USDT (Binance) yang mengikuti harga emas dan bisa beda beberapa dolar dari XAUUSD broker. Bukan saran keuangan.';
   const pos=S.pos,lv=$('posLv'),tag=$('posTag'),pp=$('posPips');
   if(pos){
     const fl=(pos.dir==='BUY'?S.price-pos.entry:pos.entry-S.price)*10;
     tag.className='tag'+(pos.dir==='BUY'?' buy':'');tag.textContent=pos.dir;
     pp.className='pips'+(fl<0?' neg':'');pp.textContent=`${f1(fl)} pips`;
-    $('posNote').textContent=pos.t1?'TP1 kena · 50% aman · SL di BE · sisa ke TP2':`Menunggu TP1 · dibuka ${wib(pos.t)} WIB`;
+    $('posNote').textContent=(pos.t1?'TP1 kena · 50% aman · SL di BE · sisa ke TP2':`Menunggu TP1 · dibuka ${wib(pos.t)} WIB`)+(ea?` · floating ${f2(pos.float)} ${ea.cur}`:'');
     lv.innerHTML=[['ENTRY',f2(pos.entry),''],[pos.t1?'SL · DI ENTRY':'SL',f2(pos.sl),pos.t1?'ok':''],['TP1 · 1R',pos.t1?'✓ KENA':f2(pos.tp1),pos.t1?'ok':''],['TP2 · 2R',f2(pos.tp2),'ok']]
       .map(([a,b,c])=>`<div><small>${a}</small><b class="${c}">${b}</b></div>`).join('');
   }else{
-    const L=S.trades[S.trades.length-1];
+    const L=ea?null:S.trades[S.trades.length-1];
     tag.className='tag idle';tag.textContent='STANDBY';pp.className='pips';pp.textContent='–';
     $('posNote').textContent=L?`Trade terakhir: ${L.dir} ${wib(L.t)} → ${L.why}, ${f1(L.pips)} pips`:'Belum ada posisi. Agen lagi berburu setup.';
     lv.innerHTML='';
@@ -263,10 +334,60 @@ function render(){
   $('team').innerHTML=AG.map(a=>`<div class="ag${(a.id==='guard'&&pos)||(a.id==='exec'&&pos)||(a.id==='tech'&&BUB.tech==='!')?' on':''}"><canvas class="av" width="22" height="22" data-av="${a.id}"></canvas><div><h2>${a.n}<em>${a.r}</em></h2><p>${esc(MSG[a.id]||'')}</p></div></div>`).join('');
   document.querySelectorAll('[data-av]').forEach(c=>{const a=AG.find(x=>x.id===c.dataset.av),g=c.getContext('2d');g.imageSmoothingEnabled=false;g.save();g.translate(11,21);g.scale(0.5,0.5);drawGuy(g,0,0,a,0);g.restore()});
   const all=S.trades,w=all.filter(t=>t.r>0).length,totP=all.reduce((a,t)=>a+t.pips,0),totR=all.reduce((a,t)=>a+t.r,0);
-  $('stats').innerHTML=[['Trade selesai',all.length],['Win rate',all.length?Math.round(w/all.length*100)+'%':'–'],['Total pips',f1(totP)],['Total R',(totR>=0?'+':'')+totR.toFixed(1)]]
+  if(ea){const cl=ea.closed||[];$('stats').innerHTML=[['Entry hari ini',ea.today.n],['P/L hari ini',f2(ea.today.pl)],['Leg kena TP',cl.filter(x=>x.why==='TP').length],['Leg kena SL',cl.filter(x=>x.why==='SL').length]]
+    .map(([a,b])=>`<div><small>${a}</small><b>${b}</b></div>`).join('')}
+  else $('stats').innerHTML=[['Trade selesai',all.length],['Win rate',all.length?Math.round(w/all.length*100)+'%':'–'],['Total pips',f1(totP)],['Total R',(totR>=0?'+':'')+totR.toFixed(1)]]
     .map(([a,b])=>`<div><small>${a}</small><b>${b}</b></div>`).join('');
   $('log').innerHTML=S.log.slice(-40).reverse().map(e=>`<li><time>${wib(e.t)}</time><span class="${e.c}">${esc(e.m)}</span></li>`).join('')||'<li>Belum ada aktivitas di data ini.</li>';
+  checkAlarm();
 }
+
+// ================== ALARM ==================
+let AC=null,alOn=false,wake=null,seen=null,ringTimer=null,baseTitle=document.title;
+try{alOn=localStorage.getItem('kantorAlarm')==='1'}catch(e){}
+function unlock(){try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();AC.resume()}catch(e){}}
+function tone(f,start,dur,vol=.35){if(!AC)return;const o=AC.createOscillator(),g=AC.createGain();o.type='square';o.frequency.value=f;
+  g.gain.setValueAtTime(vol,AC.currentTime+start);g.gain.exponentialRampToValueAtTime(.001,AC.currentTime+start+dur);o.connect(g);g.connect(AC.destination);o.start(AC.currentTime+start);o.stop(AC.currentTime+start+dur+.02)}
+function pattern(kind){
+  const up=[523,659,784,1047],dn=[1047,784,659,523];
+  if(kind==='BUY'||kind==='SELL'){(kind==='BUY'?up:dn).forEach((f,i)=>tone(f,i*.14,.13))}
+  else if(kind==='TP1'){tone(880,0,.12);tone(1175,.15,.2)}
+  else{tone(660,0,.15);tone(523,.18,.25)}
+}
+function ring(kind,times){
+  stopRing();if(!alOn)return;let n=0;
+  const go=()=>{pattern(kind);try{navigator.vibrate&&navigator.vibrate([200,100,200])}catch(e){}if(++n>=times)stopRing()};
+  go();if(times>1)ringTimer=setInterval(go,1600);
+}
+function stopRing(){if(ringTimer){clearInterval(ringTimer);ringTimer=null}}
+async function keepAwake(){try{if(alOn&&'wakeLock' in navigator&&!wake){wake=await navigator.wakeLock.request('screen');wake.addEventListener('release',()=>{wake=null})}}catch(e){}}
+function alUI(){const b=$('alBtn');b.className=alOn?'on':'';b.setAttribute('aria-pressed',alOn);b.textContent=alOn?'🔔 Alarm nyala':'🔔 Nyalakan alarm';
+  $('alInfo').textContent=alOn?(AC?'Alarm aktif. Biarkan halaman ini tetap terbuka, layar dijaga tetap menyala.':'Ketuk "Alarm nyala" sekali lagi untuk mengaktifkan suara.'):'Alarm mati. Halaman harus tetap terbuka agar alarm bisa bunyi.'}
+function popup(kind,title,note,p){
+  const box=$('abox');box.className='abox'+(p&&p.dir==='SELL'?' sell':'');
+  $('aTitle').textContent=title;$('aBig').textContent=kind;$('aNote').textContent=note;
+  $('aLv').innerHTML=p?[['ENTRY',p.entry],['SL',p.sl],['TP1 · 1R',p.tp1],['TP2 · 2R',p.tp2]].map(([a,b])=>`<div><small>${a}</small><b>${f2(b)}</b></div>`).join(''):'';
+  $('alarm').hidden=false;document.title=`🔔 ${kind} · ${baseTitle}`;
+}
+function checkAlarm(){
+  const p=S.pos,key=p?`${p.dir}@${p.t}`:'',st={key,t1:!!(p&&p.t1)};
+  if(seen===null){seen=st;return}           // jangan bunyi untuk posisi lama saat halaman baru dibuka
+  if(key&&key!==seen.key){
+    ring(p.dir,6);popup(p.dir,`SINYAL ${p.dir} XAUUSD`,`Muncul ${wib(p.t)} WIB. Pasang SL & TP sesuai angka di bawah.`,p);
+  }else if(key&&st.t1&&!seen.t1){
+    ring('TP1',2);popup('TP1','TP1 KENA',`Tutup setengah posisi ${p.dir}, geser SL ke entry.`,p);
+  }else if(!key&&seen.key){
+    const L=S.trades&&S.trades[S.trades.length-1];
+    ring('END',2);popup('SELESAI','POSISI SELESAI',L?`${L.why} · ${f1(L.pips)} pips`:'Posisi sudah ditutup (TP2, SL atau BE).',null);
+  }
+  seen=st;
+}
+$('alBtn').addEventListener('click',()=>{if(alOn&&AC){alOn=false;stopRing()}else{alOn=true;unlock();keepAwake()}
+  try{localStorage.setItem('kantorAlarm',alOn?'1':'0')}catch(e){}alUI()});
+$('alTest').addEventListener('click',()=>{unlock();const was=alOn;alOn=true;ring('BUY',1);alOn=was;alUI()});
+$('aOk').addEventListener('click',()=>{stopRing();$('alarm').hidden=true;document.title=baseTitle});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)keepAwake()});
+alUI();
 
 // ================== RUANGAN PIXEL ==================
 const cv=$('cv'),g=cv.getContext('2d');g.imageSmoothingEnabled=false;
